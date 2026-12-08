@@ -25,23 +25,25 @@ import { createInterface } from 'node:readline';
 
 const CFG = {
   // Entry signal
-  highWindowSlots: 1800, // lookback for the recent high a dip is measured from
-  dipMin: 0.22, // price must be at least this far under the recent high
-  dipMax: 0.55, // ...but no further: deeper is a collapse, not a dip
+  highWindowSlots: 1200, // lookback for the recent high a dip is measured from
+  dipMin: 0.15, // price must be at least this far under the recent high
+  dipMax: 0.4, // ...but no further: deeper is a collapse, not a dip
+  bounceMin: 0.2, // price must already have bounced this far off the post-high low
+  minNetFlowLamports: 100_000_000n, // net SOL bought over the flow window at entry
   minTrades: 6, // curve must have at least this many trades before entry
   minRealSol: 1_500_000_000n, // real SOL reserve floor at decision time
   minHighRealSol: 2_500_000_000n, // real SOL reserve the curve held at its high
   flowTrades: 6, // flow is judged over the last this many trades
-  flowMinBuys: 4, // at least this many of them buys, last trade included
+  flowMinBuys: 5, // at least this many of them buys, last trade included
   // Sizing
-  trancheLamports: 120_000_000n, // 0.12 SOL per entry, before the size cap
-  minBuyLamports: 20_000_000n, // below this the size cap makes entry pointless
+  trancheLamports: 30_000_000n, // 0.03 SOL per entry, before the size cap
+  minBuyLamports: 15_000_000n, // below this the size cap makes entry pointless
   maxEntriesPerBatch: 2,
   cashReserveLamports: 300_000_000n, // always keep this much cash uncommitted
   // Exits
-  takeProfit: 0.18, // sell when net value reaches cost * (1 + this)
-  stopLoss: 0.12, // sell when net value falls to cost * (1 - this)
-  maxHoldSlots: 700, // sell after holding this many slots regardless
+  takeProfit: 0.12, // sell when net value reaches cost * (1 + this)
+  stopLoss: 0.07, // sell when net value falls to cost * (1 - this)
+  maxHoldSlots: 180, // sell after holding this many slots regardless
   cooldownSlots: 400, // after an exit, ignore the coin this long
   // Wire tolerances
   buySlippageBps: 1000,
@@ -324,14 +326,17 @@ function entryCandidate(mint: string, c: CurveState, slot: number): Candidate | 
       net -= t.sol;
     }
   }
-  if (buys < CFG.flowMinBuys || net < 0n) return null;
+  if (buys < CFG.flowMinBuys || net < CFG.minNetFlowLamports) return null;
   // Recent high inside the lookback window, and the reserve it traded at.
   let high = 0;
   let highReal = 0n;
-  for (const s of c.samples) {
+  let highAt = -1;
+  for (let i = 0; i < c.samples.length; i++) {
+    const s = c.samples[i]!;
     if (s.price > high) {
       high = s.price;
       highReal = s.realSol;
+      highAt = i;
     }
   }
   if (high <= 0 || highReal < CFG.minHighRealSol) return null;
@@ -339,6 +344,15 @@ function entryCandidate(mint: string, c: CurveState, slot: number): Candidate | 
   if (now <= 0) return null;
   const dip = 1 - now / high;
   if (dip < CFG.dipMin || dip > CFG.dipMax) return null;
+  // The dip must have stopped falling: the lowest print since the high has
+  // to be under the current price by at least bounceMin, so we buy a bounce
+  // that has already started, never a knife still in the air.
+  let low = now;
+  for (let i = highAt; i < c.samples.length; i++) {
+    const p = c.samples[i]!.price;
+    if (p < low) low = p;
+  }
+  if (low <= 0 || now < low * (1 + CFG.bounceMin)) return null;
   const cap = maxBuyFor(c);
   const size = cap < CFG.trancheLamports ? cap : CFG.trancheLamports;
   if (size < CFG.minBuyLamports) return null;
