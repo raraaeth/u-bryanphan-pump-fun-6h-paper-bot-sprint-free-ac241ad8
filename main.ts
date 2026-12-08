@@ -171,6 +171,8 @@ const positions = new Map<string, OpenPos>();
 const pending = new Map<string, { side: 'buy' | 'sell'; mint: string; quote: bigint }>();
 const cooldownUntil = new Map<string, number>();
 let lastSlot = -1;
+let lastSeq = -1;
+let lastOrders: OrderOut[] = [];
 
 function priceOf(vSol: bigint, vTok: bigint): number {
   if (vTok <= 0n) return 0;
@@ -442,15 +444,27 @@ for await (const line of rl) {
     txFee = BigInt(hello.fees.base_fee_lamports) + BigInt(hello.fees.priority_fee_lamports);
   } else if (msg.type === 'batch') {
     const batch = msg as unknown as BatchMsg;
+    // Stale / replay guard: a batch whose slot is not newer than the last
+    // processed slot was already applied once. Re-applying it would double
+    // count trades and flow, resurrect fills, and emit a second set of
+    // orders for the same market state, so answer it without touching any
+    // state. An exact replay of the last batch (same seq and slot) gets the
+    // cached reply back verbatim, which makes the retry idempotent; any
+    // other stale batch gets an empty reply for its own seq.
+    if (lastSlot >= 0 && batch.slot <= lastSlot) {
+      const orders = batch.seq === lastSeq && batch.slot === lastSlot ? lastOrders : [];
+      process.stdout.write(JSON.stringify({ type: 'reply', seq: batch.seq, orders }) + '\n');
+      continue;
+    }
     lastSlot = batch.slot;
+    lastSeq = batch.seq;
     applyFills(batch);
     applyAccount(batch);
     applyEvents(batch);
     const orders = decide(batch);
+    lastOrders = orders;
     process.stdout.write(JSON.stringify({ type: 'reply', seq: batch.seq, orders }) + '\n');
   } else if (msg.type === 'done') {
     break;
   }
 }
-
-void lastSlot;
